@@ -1,0 +1,20 @@
+{
+  "name": "campus-lost-found",
+  "version": "1.0.0",
+  "private": true,
+  "description": "校园失物招领智能平台（寻回）——失物/招领发布、AI 智能匹配、认领流程、管理员审核与数据看板",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "seed": "node server/seed.js",
+    "reset": "node server/seed.js --reset"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.5.1",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
