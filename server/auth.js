@@ -70,20 +70,24 @@ function verifyToken(token) {
   }
 }
 
-function loadUser(uid) {
+async function loadUser(uid) {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
 }
 
 /** 解析 Authorization: Bearer <token>，把用户挂到 req.user */
-function attachUser(req, res, next) {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  const data = verifyToken(token);
-  if (data) {
-    const user = loadUser(data.uid);
-    if (user && user.status === 'active') req.user = user;
+async function attachUser(req, res, next) {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    const data = verifyToken(token);
+    if (data) {
+      const user = await loadUser(data.uid);
+      if (user && user.status === 'active') req.user = user;
+    }
+    next();
+  } catch (err) {
+    next(err);
   }
-  next();
 }
 
 function requireAuth(req, res, next) {

@@ -1,10 +1,11 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const Database = require('better-sqlite3');
+const { Pool, types } = require('pg');
 const config = require('./env');
 const { nowISO } = require('./util');
+
+// PostgreSQL 的 COUNT 和 BIGSERIAL 默认返回字符串，统一转成前端需要的数字。
+types.setTypeParser(20, (value) => Number(value));
 
 const CATEGORIES = [
   { name: '证件卡片', icon: '🪪', keywords: '身份证,学生卡,校园卡,一卡通,饭卡,银行卡,证件,护照,借书证,社保卡,校园码' },
@@ -19,15 +20,9 @@ const CATEGORIES = [
   { name: '其他', icon: '📦', keywords: '其他' },
 ];
 
-fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
-
-const db = new Database(config.dbFile);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-
-db.exec(`
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id BIGSERIAL PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   password TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -40,7 +35,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS categories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id BIGSERIAL PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   icon TEXT DEFAULT '',
   keywords TEXT DEFAULT '',
@@ -48,12 +43,12 @@ CREATE TABLE IF NOT EXISTS categories (
 );
 
 CREATE TABLE IF NOT EXISTS items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL,
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id),
   type TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT DEFAULT '',
-  category_id INTEGER,
+  category_id BIGINT,
   location TEXT DEFAULT '',
   event_time TEXT DEFAULT '',
   contact TEXT DEFAULT '',
@@ -62,12 +57,11 @@ CREATE TABLE IF NOT EXISTS items (
   ai_category TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending',
   review_note TEXT DEFAULT '',
-  reviewed_by INTEGER,
+  reviewed_by BIGINT,
   reviewed_at TEXT,
   views INTEGER DEFAULT 0,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  FOREIGN KEY (user_id) REFERENCES users(id)
+  updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
@@ -76,32 +70,30 @@ CREATE INDEX IF NOT EXISTS idx_items_user ON items(user_id);
 CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at);
 
 CREATE TABLE IF NOT EXISTS claims (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  item_id INTEGER NOT NULL,
-  applicant_id INTEGER NOT NULL,
+  id BIGSERIAL PRIMARY KEY,
+  item_id BIGINT NOT NULL REFERENCES items(id),
+  applicant_id BIGINT NOT NULL REFERENCES users(id),
   message TEXT NOT NULL,
   contact TEXT DEFAULT '',
   proofs TEXT DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'pending',
-  handler_id INTEGER,
+  handler_id BIGINT,
   handled_at TEXT,
   reject_reason TEXT DEFAULT '',
-  created_at TEXT NOT NULL,
-  FOREIGN KEY (item_id) REFERENCES items(id),
-  FOREIGN KEY (applicant_id) REFERENCES users(id)
+  created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_claims_item ON claims(item_id);
 CREATE INDEX IF NOT EXISTS idx_claims_applicant ON claims(applicant_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL,
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL,
   type TEXT NOT NULL DEFAULT 'system',
   title TEXT NOT NULL,
   content TEXT DEFAULT '',
   ref_type TEXT DEFAULT '',
-  ref_id INTEGER,
+  ref_id BIGINT,
   is_read INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
@@ -109,31 +101,149 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  admin_id INTEGER,
+  id BIGSERIAL PRIMARY KEY,
+  admin_id BIGINT,
   action TEXT NOT NULL,
   target_type TEXT DEFAULT '',
-  target_id INTEGER,
+  target_id BIGINT,
   detail TEXT DEFAULT '',
   created_at TEXT NOT NULL
 );
-`);
+`;
 
-function seedCategories() {
-  const count = db.prepare('SELECT COUNT(*) AS c FROM categories').get().c;
-  if (count > 0) return;
-  const insert = db.prepare(
-    'INSERT INTO categories (name, icon, keywords, sort) VALUES (?, ?, ?, ?)'
-  );
-  const tx = db.transaction(() => {
-    CATEGORIES.forEach((c, i) => insert.run(c.name, c.icon, c.keywords, i + 1));
-  });
-  tx();
+let pool;
+let initPromise;
+
+function getPool() {
+  if (!config.databaseUrl) {
+    throw new Error('未配置 DATABASE_URL，请先在 Neon 创建数据库并配置连接地址');
+  }
+  if (!pool) {
+    pool = new Pool({
+      connectionString: config.databaseUrl,
+      ssl: /localhost|127\.0\.0\.1/.test(config.databaseUrl)
+        ? false
+        : { rejectUnauthorized: false },
+      max: 1,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 15000,
+    });
+  }
+  return pool;
 }
-seedCategories();
 
-function getCategoryMap() {
-  const rows = db.prepare('SELECT * FROM categories ORDER BY sort').all();
+// 路由沿用“?”占位符，这里统一转换为 PostgreSQL 的 $1、$2 格式。
+function toPostgres(sql) {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+async function initialize() {
+  const client = await getPool().connect();
+  let locked = false;
+  try {
+    // 多个 Serverless 实例同时冷启动时，串行执行建表和分类初始化。
+    await client.query('SELECT pg_advisory_lock($1)', [84622107]);
+    locked = true;
+    await client.query(SCHEMA);
+    const values = [];
+    const params = [];
+    CATEGORIES.forEach((category, index) => {
+      const offset = index * 4;
+      values.push(`($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4})`);
+      params.push(category.name, category.icon, category.keywords, index + 1);
+    });
+    await client.query(
+      `INSERT INTO categories (name, icon, keywords, sort) VALUES ${values.join(',')}
+       ON CONFLICT (name) DO NOTHING`,
+      params
+    );
+  } finally {
+    if (locked) await client.query('SELECT pg_advisory_unlock($1)', [84622107]);
+    client.release();
+  }
+}
+
+function init() {
+  if (!initPromise) {
+    initPromise = initialize().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+async function get(sql, params = [], client = null, skipInit = false) {
+  if (!skipInit) await init();
+  const result = await (client || getPool()).query(toPostgres(sql), params);
+  return result.rows[0];
+}
+
+async function all(sql, params = [], client = null, skipInit = false) {
+  if (!skipInit) await init();
+  const result = await (client || getPool()).query(toPostgres(sql), params);
+  return result.rows;
+}
+
+async function run(sql, params = [], client = null, skipInit = false) {
+  if (!skipInit) await init();
+  let text = toPostgres(sql);
+  if (/^\s*INSERT\s/i.test(text) && !/\bRETURNING\b/i.test(text)) {
+    text = `${text.trim().replace(/;+$/, '')} RETURNING id`;
+  }
+  const result = await (client || getPool()).query(text, params);
+  return {
+    changes: result.rowCount,
+    lastInsertRowid: result.rows[0] ? result.rows[0].id : undefined,
+  };
+}
+
+function prepare(sql, client = null, skipInit = false) {
+  return {
+    get: (...params) => get(sql, params, client, skipInit),
+    all: (...params) => all(sql, params, client, skipInit),
+    run: (...params) => run(sql, params, client, skipInit),
+  };
+}
+
+async function exec(sql) {
+  await init();
+  return getPool().query(sql);
+}
+
+async function transaction(callback) {
+  await init();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const tx = {
+      prepare: (sql) => prepare(sql, client, true),
+      exec: (sql) => client.query(sql),
+    };
+    const result = await callback(tx);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+const db = {
+  prepare: (sql) => prepare(sql),
+  exec,
+  transaction,
+  async close() {
+    if (pool) await pool.end();
+    pool = null;
+  },
+};
+
+async function getCategoryMap() {
+  const rows = await db.prepare('SELECT * FROM categories ORDER BY sort').all();
   const byId = new Map();
   const byName = new Map();
   for (const row of rows) {
@@ -143,16 +253,16 @@ function getCategoryMap() {
   return { rows, byId, byName };
 }
 
-function notify(userId, { type = 'system', title, content = '', refType = '', refId = null }) {
-  db.prepare(
+async function notify(userId, { type = 'system', title, content = '', refType = '', refId = null }) {
+  await db.prepare(
     'INSERT INTO notifications (user_id, type, title, content, ref_type, ref_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
   ).run(userId, type, title, content, refType, refId, nowISO());
 }
 
-function audit(adminId, action, targetType, targetId, detail = '') {
-  db.prepare(
+async function audit(adminId, action, targetType, targetId, detail = '') {
+  await db.prepare(
     'INSERT INTO audit_logs (admin_id, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).run(adminId, action, targetType, targetId, detail, nowISO());
 }
 
-module.exports = { db, CATEGORIES, getCategoryMap, notify, audit };
+module.exports = { db, CATEGORIES, getCategoryMap, notify, audit, init };

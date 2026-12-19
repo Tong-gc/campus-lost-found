@@ -31,8 +31,7 @@ loadEnvFile();
 const config = {
   root: ROOT,
   port: Number(process.env.PORT || 3000),
-  dbFile: path.resolve(ROOT, process.env.DB_FILE || 'data/app.db'),
-  uploadDir: path.resolve(ROOT, process.env.UPLOAD_DIR || 'data/uploads'),
+  databaseUrl: (process.env.DATABASE_URL || '').trim(),
   frontendUrl: (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, ''),
   jwtSecret: process.env.JWT_SECRET || 'campus-lost-found-dev-secret',
   tokenTtl: 7 * 24 * 3600,

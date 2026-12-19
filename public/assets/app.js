@@ -579,13 +579,13 @@
       reader.onload = function () {
         var img = new Image();
         img.onload = function () {
-          var max = 1000;
+          var max = 900;
           var scale = Math.min(1, max / Math.max(img.width, img.height));
           var canvas = document.createElement('canvas');
           canvas.width = Math.round(img.width * scale);
           canvas.height = Math.round(img.height * scale);
           canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL('image/jpeg', 0.82));
+          resolve(canvas.toDataURL('image/jpeg', 0.76));
         };
         img.onerror = reject;
         img.src = reader.result;

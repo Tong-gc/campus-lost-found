@@ -51,8 +51,8 @@ function parseJSONLoose(text) {
   return JSON.parse(s.slice(start, end + 1));
 }
 
-function resolveCategory(name, text) {
-  const map = getCategoryMap();
+async function resolveCategory(name, text) {
+  const map = await getCategoryMap();
   const clean = String(name || '').trim();
   if (clean && map.byName.has(clean)) return map.byName.get(clean);
   if (clean) {
@@ -64,10 +64,10 @@ function resolveCategory(name, text) {
   return map.byName.get(guess.name) || map.rows[map.rows.length - 1];
 }
 
-function localResult(title, description) {
+async function localResult(title, description) {
   const text = `${title} ${description}`.trim();
   const guess = local.classify(text);
-  const cat = resolveCategory(guess.name, text);
+  const cat = await resolveCategory(guess.name, text);
   return {
     provider: 'local',
     categoryId: cat.id,
@@ -80,18 +80,20 @@ function localResult(title, description) {
   };
 }
 
-function categoryPrompt() {
-  return getCategoryMap().rows.map((r) => r.name).join('、');
+async function categoryPrompt() {
+  const map = await getCategoryMap();
+  return map.rows.map((r) => r.name).join('、');
 }
 
 /** 图片识别 + 文本分析统一入口 */
 async function analyzeContent({ title = '', description = '', image = '' } = {}) {
   if (!enabled()) return localResult(title, description);
 
+  const categories = await categoryPrompt();
   const instruction = `你是校园失物招领平台的智能识别助手。请结合物品图片和文字描述，输出严格的 JSON（不要输出任何多余文字）：
 {"category":"类别","name":"物品规范名称","tags":["标签"],"summary":"一句话描述，30字以内","confidence":0.85}
 要求：
-1. category 必须严格取自以下列表之一：${categoryPrompt()}；
+1. category 必须严格取自以下列表之一：${categories}；
 2. tags 输出 3-6 个，优先包含颜色、品牌、材质、显著特征等可用于比对的词；
 3. confidence 为 0-1 之间的小数，表示识别把握程度。`;
 
@@ -115,7 +117,7 @@ async function analyzeContent({ title = '', description = '', image = '' } = {})
       model: image ? config.ai.visionModel : config.ai.textModel,
     });
     const data = parseJSONLoose(raw);
-    const cat = resolveCategory(data.category, `${data.name || ''} ${title} ${description}`);
+    const cat = await resolveCategory(data.category, `${data.name || ''} ${title} ${description}`);
     const tags = Array.isArray(data.tags) ? data.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 6) : [];
     return {
       provider: 'ai',
@@ -129,8 +131,9 @@ async function analyzeContent({ title = '', description = '', image = '' } = {})
       note: `由 ${image ? config.ai.visionModel : config.ai.textModel} 识别`,
     };
   } catch (err) {
+    const fallback = await localResult(title, description);
     return {
-      ...localResult(title, description),
+      ...fallback,
       note: `AI 调用失败，已切换本地算法（${err.message}）`,
     };
   }

@@ -19,13 +19,13 @@ const LIST_FIELDS = `i.*, c.name AS category_name, c.icon AS category_icon,
   LEFT JOIN categories c ON c.id = i.category_id
   LEFT JOIN users u ON u.id = i.user_id`;
 
-function attachMyClaimStatus(rows, userId) {
+async function attachMyClaimStatus(rows, userId) {
   if (!userId || !rows.length) return rows;
   const ids = rows.map((r) => r.id);
   const placeholders = ids.map(() => '?').join(',');
-  const claims = db
-    .prepare(`SELECT item_id, status FROM claims WHERE applicant_id = ? AND item_id IN (${placeholders})`)
-    .all(userId, ...ids);
+  const claims = await db.prepare(
+    `SELECT item_id, status FROM claims WHERE applicant_id = ? AND item_id IN (${placeholders})`
+  ).all(userId, ...ids);
   const map = new Map(claims.map((c) => [c.item_id, c.status]));
   for (const row of rows) row.my_claim_status = map.get(row.id) || null;
   return rows;
@@ -70,19 +70,18 @@ router.get(
     }
 
     const whereSQL = where.length ? ` WHERE ${where.join(' AND ')}` : '';
-    const total = db
-      .prepare(`SELECT COUNT(*) AS c FROM items i${whereSQL}`)
-      .get(...params).c;
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS c FROM items i${whereSQL}`).get(...params);
+    const total = totalRow.c;
 
     let orderBy = 'i.created_at DESC';
     if (req.query.sort === 'hot') orderBy = 'i.views DESC, i.created_at DESC';
     if (req.query.sort === 'oldest') orderBy = 'i.created_at ASC';
 
-    const rows = db
-      .prepare(`${'SELECT ' + LIST_FIELDS}${whereSQL} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
-      .all(...params, pageSize, (page - 1) * pageSize);
+    const rows = await db.prepare(
+      `SELECT ${LIST_FIELDS}${whereSQL} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+    ).all(...params, pageSize, (page - 1) * pageSize);
 
-    attachMyClaimStatus(rows, req.user && req.user.id);
+    await attachMyClaimStatus(rows, req.user && req.user.id);
 
     res.json({
       list: rows.map((r) => shapeItem(r, req.user)),
@@ -106,10 +105,10 @@ router.get(
       extra = ' AND i.status = ?';
       params.push(status);
     }
-    const rows = db
-      .prepare(`SELECT ${LIST_FIELDS} WHERE i.user_id = ?${extra} ORDER BY i.created_at DESC LIMIT 100`)
-      .all(...params);
-    attachMyClaimStatus(rows, req.user.id);
+    const rows = await db.prepare(
+      `SELECT ${LIST_FIELDS} WHERE i.user_id = ?${extra} ORDER BY i.created_at DESC LIMIT 100`
+    ).all(...params);
+    await attachMyClaimStatus(rows, req.user.id);
     res.json({ list: rows.map((r) => shapeItem(r, req.user)) });
   })
 );
@@ -119,7 +118,7 @@ router.get(
   '/:id',
   asyncHandler(async (req, res) => {
     const id = toInt(req.params.id, 0);
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
+    const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
     if (!row) throw new AppError('信息不存在或已删除', 404);
 
     const isOwner = req.user && req.user.id === row.user_id;
@@ -128,21 +127,20 @@ router.get(
       throw new AppError('该信息暂不可查看', 403);
     }
 
-    db.prepare('UPDATE items SET views = views + 1 WHERE id = ?').run(id);
+    await db.prepare('UPDATE items SET views = views + 1 WHERE id = ?').run(id);
 
-    attachMyClaimStatus([row], req.user && req.user.id);
+    await attachMyClaimStatus([row], req.user && req.user.id);
     const item = shapeItem(row, req.user);
 
     if (!item.contact && req.user && item.myClaimStatus === 'approved') {
       item.contact = row.contact || '';
     }
 
-    const claims = db
-      .prepare(
-        `SELECT cl.*, u.name AS applicant_name FROM claims cl LEFT JOIN users u ON u.id = cl.applicant_id
-         WHERE cl.item_id = ? ORDER BY cl.created_at DESC`
-      )
-      .all(id)
+    const claimRows = await db.prepare(
+      `SELECT cl.*, u.name AS applicant_name FROM claims cl LEFT JOIN users u ON u.id = cl.applicant_id
+       WHERE cl.item_id = ? ORDER BY cl.created_at DESC`
+    ).all(id);
+    const claims = claimRows
       .filter((c) => isOwner || isAdmin || (req.user && c.applicant_id === req.user.id))
       .map((c) => ({
         id: c.id,
@@ -175,7 +173,7 @@ router.post(
     if (description.length < 5) throw new AppError('请补充物品描述，至少 5 个字');
 
     const categoryId = toInt(req.body.categoryId, 0);
-    const category = categoryId ? db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId) : null;
+    const category = categoryId ? await db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId) : null;
     if (!category) throw new AppError('请选择物品分类');
 
     const location = str(req.body.location, 60);
@@ -207,29 +205,27 @@ router.post(
 
     const status = req.user.role === 'admin' ? 'approved' : 'pending';
     const now = nowISO();
-    const info = db
-      .prepare(
-        `INSERT INTO items (user_id, type, title, description, category_id, location, event_time, contact, images, ai_tags, ai_category, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        req.user.id,
-        type,
-        title,
-        description,
-        category.id,
-        location,
-        eventTime,
-        contact,
-        JSON.stringify(images),
-        JSON.stringify(tags),
-        aiCategory,
-        status,
-        now,
-        now
-      );
+    const info = await db.prepare(
+      `INSERT INTO items (user_id, type, title, description, category_id, location, event_time, contact, images, ai_tags, ai_category, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      req.user.id,
+      type,
+      title,
+      description,
+      category.id,
+      location,
+      eventTime,
+      contact,
+      JSON.stringify(images),
+      JSON.stringify(tags),
+      aiCategory,
+      status,
+      now,
+      now
+    );
 
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(info.lastInsertRowid);
+    const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(info.lastInsertRowid);
     res.json({
       item: shapeItem(row, req.user),
       message: status === 'approved' ? '发布成功' : '发布成功，等待管理员审核后公开展示',
@@ -243,7 +239,7 @@ router.put(
   requireAuth,
   asyncHandler(async (req, res) => {
     const id = toInt(req.params.id, 0);
-    const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+    const item = await db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     if (!item) throw new AppError('信息不存在', 404);
     if (item.user_id !== req.user.id && req.user.role !== 'admin') {
       throw new AppError('只能编辑自己发布的信息', 403);
@@ -255,15 +251,13 @@ router.put(
     const eventTime = str(req.body.eventTime, 19) || item.event_time;
     const contact = req.body.contact === undefined ? item.contact : str(req.body.contact, 100);
     const categoryId = toInt(req.body.categoryId, item.category_id);
-    const category = db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId);
+    const category = await db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId);
     if (!category) throw new AppError('物品分类不正确');
 
     let images = JSON.parse(item.images || '[]');
     if (req.body.images !== undefined) {
       const next = Array.isArray(req.body.images) ? req.body.images.filter(Boolean).slice(0, 5) : [];
-      const kept = next.filter((src) => typeof src === 'string' && src.startsWith('/uploads/'));
-      const created = saveImages(next.filter((src) => typeof src === 'string' && src.startsWith('data:')));
-      images = [...kept, ...created];
+      images = saveImages(next);
     }
 
     const tags =
@@ -272,7 +266,7 @@ router.put(
         : JSON.parse(item.ai_tags || '[]');
 
     const status = req.user.role === 'admin' ? item.status : 'pending';
-    db.prepare(
+    await db.prepare(
       `UPDATE items SET title = ?, description = ?, category_id = ?, location = ?, event_time = ?, contact = ?,
         images = ?, ai_tags = ?, status = ?, review_note = '', updated_at = ? WHERE id = ?`
     ).run(
@@ -290,7 +284,7 @@ router.put(
     );
 
     matcher.invalidate(id);
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
+    const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
     res.json({
       item: shapeItem(row, req.user),
       message: req.user.role === 'admin' ? '已保存' : '已保存，修改后需重新审核',
@@ -304,14 +298,14 @@ router.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const id = toInt(req.params.id, 0);
-    const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+    const item = await db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     if (!item) throw new AppError('信息不存在', 404);
     if (item.user_id !== req.user.id && req.user.role !== 'admin') {
       throw new AppError('只能下架自己发布的信息', 403);
     }
-    db.prepare("UPDATE items SET status = 'offline', updated_at = ? WHERE id = ?").run(nowISO(), id);
+    await db.prepare("UPDATE items SET status = 'offline', updated_at = ? WHERE id = ?").run(nowISO(), id);
     matcher.invalidate(id);
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
+    const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
     res.json({ item: shapeItem(row, req.user), message: '已下架' });
   })
 );
@@ -322,14 +316,14 @@ router.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const id = toInt(req.params.id, 0);
-    const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+    const item = await db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     if (!item) throw new AppError('信息不存在', 404);
     if (item.user_id !== req.user.id && req.user.role !== 'admin') {
       throw new AppError('只能操作自己发布的信息', 403);
     }
-    db.prepare("UPDATE items SET status = 'resolved', updated_at = ? WHERE id = ?").run(nowISO(), id);
+    await db.prepare("UPDATE items SET status = 'resolved', updated_at = ? WHERE id = ?").run(nowISO(), id);
     matcher.invalidate(id);
-    const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
+    const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(id);
     res.json({ item: shapeItem(row, req.user), message: '已标记为已解决' });
   })
 );
@@ -340,14 +334,16 @@ router.delete(
   requireAuth,
   asyncHandler(async (req, res) => {
     const id = toInt(req.params.id, 0);
-    const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+    const item = await db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     if (!item) throw new AppError('信息不存在', 404);
     if (item.user_id !== req.user.id && req.user.role !== 'admin') {
       throw new AppError('无权删除他人的信息', 403);
     }
-    db.prepare('DELETE FROM claims WHERE item_id = ?').run(id);
-    db.prepare('DELETE FROM items WHERE id = ?').run(id);
-    if (req.user.role === 'admin') audit(req.user.id, 'delete_item', 'item', id, item.title);
+    await db.transaction(async (tx) => {
+      await tx.prepare('DELETE FROM claims WHERE item_id = ?').run(id);
+      await tx.prepare('DELETE FROM items WHERE id = ?').run(id);
+    });
+    if (req.user.role === 'admin') await audit(req.user.id, 'delete_item', 'item', id, item.title);
     matcher.invalidate(id);
     res.json({ message: '已删除' });
   })

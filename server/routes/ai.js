@@ -25,7 +25,7 @@ router.post(
   asyncHandler(async (req, res) => {
     let image = typeof req.body.image === 'string' ? req.body.image : '';
     if (image && !image.startsWith('data:image/')) image = '';
-    if (image.length > 9 * 1024 * 1024) throw new AppError('图片过大，请压缩后再试');
+    if (image.length > 1400 * 1024) throw new AppError('图片过大，请压缩后再试（单张 < 1MB）');
 
     const result = await provider.analyzeContent({
       title: str(req.body.title, 60),

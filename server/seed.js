@@ -6,7 +6,7 @@
  *   node server/seed.js --reset  # 清空业务数据后重新写入
  */
 
-const { db, notify } = require('./db');
+const { db, notify, init } = require('./db');
 const { hashPassword } = require('./auth');
 const { nowISO } = require('./util');
 
@@ -23,20 +23,22 @@ function dateOnly(days) {
   return daysAgo(days).slice(0, 10);
 }
 
+async function main() {
+await init();
+
 if (reset) {
-  db.exec('DELETE FROM claims; DELETE FROM notifications; DELETE FROM audit_logs; DELETE FROM items; DELETE FROM users;');
-  db.exec("DELETE FROM sqlite_sequence WHERE name IN ('items','claims','notifications','audit_logs','users')");
+  await db.exec('TRUNCATE claims, notifications, audit_logs, items, users RESTART IDENTITY CASCADE');
   console.log('已清空业务数据');
 }
 
-const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
+const userCount = (await db.prepare('SELECT COUNT(*) AS c FROM users').get()).c;
 if (userCount > 0 && !reset) {
   console.log('数据库已有数据，跳过初始化。如需重置请执行：npm run reset');
-  process.exit(0);
+  return;
 }
 
 const categories = new Map(
-  db.prepare('SELECT id, name FROM categories').all().map((c) => [c.name, c.id])
+  (await db.prepare('SELECT id, name FROM categories').all()).map((c) => [c.name, c.id])
 );
 
 const password = hashPassword('123456');
@@ -54,14 +56,12 @@ const users = [
 ];
 for (const [username, name, no, phone, role, ago] of users) {
   const passwordHash = role === 'admin' ? adminPassword : password;
-  const info = insertUser.run(username, passwordHash, name, no, phone, role, 'active', daysAgo(ago));
+  const info = await insertUser.run(username, passwordHash, name, no, phone, role, 'active', daysAgo(ago));
   userIds[username] = info.lastInsertRowid;
 }
 
-const insertItem = db.prepare(
-  `INSERT INTO items (user_id, type, title, description, category_id, location, event_time, contact, images, ai_tags, ai_category, status, review_note, reviewed_by, reviewed_at, views, created_at, updated_at)
-   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-);
+const INSERT_ITEM_SQL = `INSERT INTO items (user_id, type, title, description, category_id, location, event_time, contact, images, ai_tags, ai_category, status, review_note, reviewed_by, reviewed_at, views, created_at, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 /**
  * [类型, 标题, 描述, 分类, 地点, 发生的天数前, 发布者, 状态, 发布时间(天前), 浏览量, 标签, 驳回原因]
@@ -357,12 +357,13 @@ const items = [
 ];
 
 const itemIds = {};
-const insertItemTx = db.transaction(() => {
-  items.forEach((row, index) => {
+await db.transaction(async (tx) => {
+  const insertItem = tx.prepare(INSERT_ITEM_SQL);
+  for (const [index, row] of items.entries()) {
     const [type, title, description, categoryName, location, eventDays, owner, status, createdDays, views, tags, note] = row;
     const created = daysAgo(createdDays, 8 + (index % 10), (index * 7) % 60);
     const reviewed = status === 'pending' ? null : created;
-    const info = insertItem.run(
+    const info = await insertItem.run(
       userIds[owner],
       type,
       title,
@@ -384,12 +385,11 @@ const insertItemTx = db.transaction(() => {
     );
     itemIds[index] = info.lastInsertRowid;
     itemIds[title] = info.lastInsertRowid;
-  });
+  }
 });
-insertItemTx();
 
-function insertClaim(itemIndex, applicant, message, status, createdDays, extra = {}) {
-  const info = db
+async function insertClaim(itemIndex, applicant, message, status, createdDays, extra = {}) {
+  const info = await db
     .prepare(
       `INSERT INTO claims (item_id, applicant_id, message, contact, proofs, status, handler_id, handled_at, reject_reason, created_at)
        VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)`
@@ -408,42 +408,41 @@ function insertClaim(itemIndex, applicant, message, status, createdDays, extra =
   return info.lastInsertRowid;
 }
 
-insertClaim(3, 'chenmo', '杯子是不是底部有个小凹痕？我的保温杯是深蓝色 500ml，黑色杯盖，上面印着校徽，可以带上购买记录来核对。', 'pending', 3);
-insertClaim(5, 'wangxy', '这张卡是我的，姓王，卡套是绿色卡通款，里面还有一张公交卡，我可以提供学号核验。', 'pending', 2);
-insertClaim(1, 'wangxy', '耳机是我的黑色 AirPods Pro，充电盒有一道划痕，套了蓝色硅胶套，还贴了小猫贴纸，想当面确认一下。', 'pending', 2);
-insertClaim(13, 'zhaolin', '钥匙是我的，黄色小熊挂件是上学期买的，钥匙扣上还有 6 号楼门禁卡，谢谢！', 'approved', 3, {
+await insertClaim(3, 'chenmo', '杯子是不是底部有个小凹痕？我的保温杯是深蓝色 500ml，黑色杯盖，上面印着校徽，可以带上购买记录来核对。', 'pending', 3);
+await insertClaim(5, 'wangxy', '这张卡是我的，姓王，卡套是绿色卡通款，里面还有一张公交卡，我可以提供学号核验。', 'pending', 2);
+await insertClaim(1, 'wangxy', '耳机是我的黑色 AirPods Pro，充电盒有一道划痕，套了蓝色硅胶套，还贴了小猫贴纸，想当面确认一下。', 'pending', 2);
+await insertClaim(13, 'zhaolin', '钥匙是我的，黄色小熊挂件是上学期买的，钥匙扣上还有 6 号楼门禁卡，谢谢！', 'approved', 3, {
   handler: userIds.chenmo,
   contact: '13811110004',
 });
-insertClaim(7, 'wangxy', '我丢的是一把黑色长柄伞，木柄，有一根伞骨弯了，想确认一下是不是这把。', 'rejected', 5, {
+await insertClaim(7, 'wangxy', '我丢的是一把黑色长柄伞，木柄，有一根伞骨弯了，想确认一下是不是这把。', 'rejected', 5, {
   handler: userIds.chenmo,
   reason: '伞柄颜色与描述不符，暂未确认，请补充照片后再申请',
 });
 
-db.prepare("UPDATE items SET status = 'resolved' WHERE id = ?").run(itemIds[13]);
+await db.prepare("UPDATE items SET status = 'resolved' WHERE id = ?").run(itemIds[13]);
 
 // 通知
-const adminId = userIds.admin;
-db.prepare(
+await db.prepare(
   `INSERT INTO notifications (user_id, type, title, content, ref_type, ref_id, is_read, created_at)
    VALUES (?, 'system', '欢迎使用寻回平台', '发布信息后管理员会尽快审核；上传物品照片可获得 AI 自动识别与智能匹配推荐。', '', NULL, 0, ?)`
 ).run(userIds.wangxy, daysAgo(20));
 
-notify(userIds.zhaolin, {
+await notify(userIds.zhaolin, {
   type: 'claim',
   title: '收到新的认领申请',
   content: '陈默 对「第二食堂捡到深蓝色保温杯」提交了认领申请，请及时处理',
   refType: 'item',
   refId: itemIds[3],
 });
-notify(userIds.lihao, {
+await notify(userIds.lihao, {
   type: 'claim',
   title: '收到新的认领申请',
   content: '王小雨 对「图书馆三楼捡到无线耳机一副」提交了认领申请，请及时处理',
   refType: 'item',
   refId: itemIds[1],
 });
-db.prepare('UPDATE notifications SET created_at = ? WHERE id > 0 AND created_at IS NULL').run(nowISO());
+await db.prepare('UPDATE notifications SET created_at = ? WHERE id > 0 AND created_at IS NULL').run(nowISO());
 
 console.log('演示数据初始化完成');
 console.log(process.env.ADMIN_PASSWORD
@@ -451,3 +450,15 @@ console.log(process.env.ADMIN_PASSWORD
   : '  管理员：admin / 123456（张老师）');
 console.log('  学生：wangxy、lihao、chenmo、zhaolin / 123456');
 console.log(`  信息 ${items.length} 条，认领申请 5 条`);
+}
+
+if (require.main === module) {
+  main()
+    .catch((err) => {
+      console.error('数据初始化失败：', err);
+      process.exitCode = 1;
+    })
+    .finally(() => db.close());
+}
+
+module.exports = main;

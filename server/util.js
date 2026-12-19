@@ -1,10 +1,5 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const config = require('./env');
-
 class AppError extends Error {
   constructor(message, status = 400) {
     super(message);
@@ -45,26 +40,27 @@ const MIME_EXT = {
   'image/gif': 'gif',
 };
 
-/** 把前端传来的 base64 dataURL 落盘，返回可访问的相对地址 */
+/** Serverless 不写入临时磁盘，压缩后的图片以 dataURL 随业务数据保存到 Neon。 */
 function saveImage(dataUrl) {
   if (typeof dataUrl !== 'string') throw new AppError('图片格式不正确');
   if (dataUrl.startsWith('/uploads/')) return dataUrl;
   const match = /^data:([\w/+.-]+);base64,([\s\S]+)$/.exec(dataUrl);
   if (!match) throw new AppError('图片格式不正确，请重新选择图片');
-  const ext = MIME_EXT[match[1].toLowerCase()];
-  if (!ext) throw new AppError('仅支持 jpg / png / webp / gif 格式的图片');
+  if (!MIME_EXT[match[1].toLowerCase()]) {
+    throw new AppError('仅支持 jpg / png / webp / gif 格式的图片');
+  }
   const buffer = Buffer.from(match[2], 'base64');
   if (!buffer.length) throw new AppError('图片内容为空');
-  if (buffer.length > 8 * 1024 * 1024) throw new AppError('图片过大，请压缩后再上传（单张 < 8MB）');
-  fs.mkdirSync(config.uploadDir, { recursive: true });
-  const name = crypto.randomBytes(8).toString('hex') + '.' + ext;
-  fs.writeFileSync(path.join(config.uploadDir, name), buffer);
-  return '/uploads/' + name;
+  if (buffer.length > 1024 * 1024) throw new AppError('单张图片不能超过 1MB，请更换或压缩图片');
+  return dataUrl;
 }
 
 function saveImages(list, limit = 5) {
   const arr = Array.isArray(list) ? list.filter(Boolean).slice(0, limit) : [];
-  return arr.map(saveImage);
+  const images = arr.map(saveImage);
+  const total = images.reduce((sum, image) => sum + image.length, 0);
+  if (total > 3 * 1024 * 1024) throw new AppError('图片总大小不能超过 3MB，请减少图片数量');
+  return images;
 }
 
 /** 不传密码等敏感字段的用户信息 */

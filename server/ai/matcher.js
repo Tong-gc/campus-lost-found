@@ -17,18 +17,16 @@ function invalidate(itemId) {
  * 寻物启事(lost) ⇄ 失物招领(found)
  */
 async function findMatches(itemId, { limit = 6, force = false } = {}) {
-  const row = db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(itemId);
+  const row = await db.prepare(`${ITEM_SELECT} WHERE i.id = ?`).get(itemId);
   if (!row) return { provider: 'local', matches: [] };
 
   const key = Number(itemId);
   const cached = cache.get(key);
   if (!force && cached && Date.now() - cached.at < CACHE_TTL) return cached.data;
 
-  const candidates = db
-    .prepare(
-      `${ITEM_SELECT} WHERE i.type != ? AND i.status IN ('approved','resolved') AND i.id != ? ORDER BY i.created_at DESC LIMIT 300`
-    )
-    .all(row.type, key);
+  const candidates = await db.prepare(
+    `${ITEM_SELECT} WHERE i.type != ? AND i.status IN ('approved','resolved') AND i.id != ? ORDER BY i.created_at DESC LIMIT 300`
+  ).all(row.type, key);
 
   const source = {
     title: row.title,
