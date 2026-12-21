@@ -24,6 +24,10 @@ function dateOnly(days) {
 }
 
 async function main() {
+if (!process.env.DATABASE_URL) {
+  console.log('未配置 DATABASE_URL，跳过演示数据初始化');
+  return;
+}
 await init();
 
 if (reset) {
