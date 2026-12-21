@@ -9,7 +9,7 @@
     "dev": "node server/index.js",
     "seed": "node server/seed.js",
     "reset": "node server/seed.js --reset",
-    "vercel-build": "node server/seed.js"
+    "vercel-build": "node server/seed.js || echo seed-skipped"
   },
   "dependencies": {
     "express": "^4.21.2",
